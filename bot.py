@@ -474,4 +474,387 @@ async def send_welcome_packet(member: discord.Member, is_test: bool = False, ove
         emb = discord.Embed(title=title_txt[:250], description=body_txt[:3800], color=col, timestamp=discord.utils.utcnow())
         emb.set_author(name=f"{member.display_name} (@{member.name})", icon_url=member.display_avatar.url)
         emb.set_thumbnail(url=member.display_avatar.url)
-        emb.set_footer(text=f"User ID: {member.id} • {g.name} Welcomer V100" + (" [
+        emb.set_footer(text=f"User ID: {member.id} • {g.name} Welcomer V100" + (" [TEST PREVIEW]" if is_test else ""))
+
+        card_file = None
+        if c.get("use_card_image", True):
+            card_file = await generate_welcome_card(member, c.get("accent_hex", "F5B800"), inv_plain)
+            if card_file:
+                emb.set_image(url="attachment://welcome_card.png")
+            elif c.get("banner_url"):
+                emb.set_image(url=c["banner_url"])
+        elif c.get("banner_url"):
+            emb.set_image(url=c["banner_url"])
+
+        view = WelcomeInteractView(c.get("rules_url", ""), c.get("group_url", ""))
+        try:
+            if card_file:
+                await w_ch.send(content=member.mention, embed=emb, file=card_file, view=view)
+            else:
+                await w_ch.send(content=member.mention, embed=emb, view=view)
+        except Exception as e:
+            print(f"Welcome send error: {e}")
+
+    if not is_test:
+        c["total_welcomed"] = int(c.get("total_welcomed", 0)) + 1
+        save_db()
+
+    # 6. Optional Custom Welcome DM Packet
+    if c.get("dm_enabled", True) and not member.bot and not is_test:
+        dm_txt = render_vars(c["dm_message"], member, inviter_str, inv_cnt)
+        dm_emb = discord.Embed(
+            title=f"👋 Welcome to {g.name}!",
+            description=dm_txt[:2000],
+            color=parse_hex_color(c.get("accent_hex", "F5B800")),
+        )
+        if g.icon:
+            dm_emb.set_thumbnail(url=g.icon.url)
+        dm_view = discord.ui.View()
+        if c.get("rules_url", "").startswith(("http://", "https://")):
+            dm_view.add_item(discord.ui.Button(label="Official Rules", style=discord.ButtonStyle.link, emoji="📜", url=c["rules_url"]))
+        if c.get("group_url", "").startswith(("http://", "https://")):
+            dm_view.add_item(discord.ui.Button(label="Official Group", style=discord.ButtonStyle.link, emoji="🌐", url=c["group_url"]))
+        try:
+            await member.send(embed=dm_emb, view=dm_view if len(dm_view.children) > 0 else None)
+        except Exception:
+            pass
+
+    # 7. Milestone Celebration Check (50, 100, 250, 500, 1000...)
+    m_cnt = g.member_count or len(g.members)
+    if not is_test and w_ch and m_cnt in MILESTONES:
+        try:
+            await w_ch.send(
+                embed=discord.Embed(
+                    title=f"🎉 SERVER MILESTONE REACHED — {m_cnt:,} MEMBERS!",
+                    description=f"Huge shoutout to {member.mention} for making **{g.name}** hit **`{m_cnt:,}`** members! 🚀",
+                    color=discord.Color.brand_green(),
+                )
+            )
+        except Exception:
+            pass
+
+
+# =====================================================================
+# 7. BOT CORE & LIVE EVENT LISTENERS
+# =====================================================================
+class WelcomerV100Bot(commands.Bot):
+    def __init__(self, mem_i: bool = True):
+        intents = discord.Intents.default()
+        intents.members = mem_i
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self._synced = False
+
+    async def setup_hook(self):
+        self.add_view(WelcomeInteractView())
+        if not self._synced:
+            try:
+                await self.tree.sync()
+                self._synced = True
+            except Exception as e:
+                print(f"Sync notice: {e}")
+
+    async def on_ready(self):
+        global BOT_STATUS
+        BOT_STATUS = f"ONLINE as {self.user}"
+        print(f"✅ Advanced Welcomer V100 ONLINE as {self.user} (PNG Cards: {PIL_AVAILABLE})")
+        for g in self.guilds:
+            asyncio.create_task(refresh_guild_invites(g))
+        try:
+            await self.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="New Arrivals ✦ V100"))
+        except Exception:
+            pass
+
+    async def on_invite_create(self, invite: discord.Invite):
+        if invite.guild:
+            await refresh_guild_invites(invite.guild)
+
+    async def on_invite_delete(self, invite: discord.Invite):
+        if invite.guild:
+            await refresh_guild_invites(invite.guild)
+
+    async def on_member_join(self, member: discord.Member):
+        await send_welcome_packet(member, is_test=False)
+
+    async def on_member_remove(self, member: discord.Member):
+        """Saves safe roles for Rejoin Memory, updates Invite Left stats & posts Goodbye card."""
+        g = member.guild
+        c = gcfg(g.id)
+
+        if not member.bot and c.get("restore_roles", True):
+            safe_ids = [
+                r.id for r in member.roles
+                if not r.is_default() and not r.managed and not r.permissions.administrator and not r.permissions.manage_guild
+            ]
+            if safe_ids:
+                c["saved_roles"][str(member.id)] = safe_ids[:15]
+
+        rec = c["invited_by"].pop(str(member.id), None)
+        if rec and not rec.get("fake"):
+            inv_id = str(rec["inviter"])
+            if inv_id in c["invite_stats"]:
+                c["invite_stats"][inv_id]["left"] = int(c["invite_stats"][inv_id].get("left", 0)) + 1
+        save_db()
+
+        gb_ch = g.get_channel(c.get("goodbye_ch", 0))
+        if gb_ch:
+            dur = format_duration(discord.utils.utcnow() - member.joined_at) if member.joined_at else "Unknown"
+            txt = render_vars(c["goodbye_msg"], member, duration=dur)
+            emb = discord.Embed(description=txt, color=discord.Color.dark_grey(), timestamp=discord.utils.utcnow())
+            emb.set_author(name=f"{member.display_name} left the server", icon_url=member.display_avatar.url)
+            try:
+                await gb_ch.send(embed=emb)
+            except Exception:
+                pass
+
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        """Celebrates new Nitro Server Boosters automatically!"""
+        if before.premium_since is None and after.premium_since is not None:
+            g = after.guild
+            c = gcfg(g.id)
+            b_ch = g.get_channel(c.get("boost_ch", 0)) or g.get_channel(c.get("welcome_ch", 0))
+            if b_ch:
+                emb = discord.Embed(
+                    title="💎 NEW SERVER BOOST — THANK YOU!",
+                    description=(
+                        f"{after.mention} just boosted **{g.name}**!\n"
+                        f"🚀 **Total Boosts:** `{g.premium_subscription_count}` • 🏆 **Server Level:** `Tier {g.premium_tier}`"
+                    ),
+                    color=discord.Color.from_rgb(244, 127, 255),
+                    timestamp=discord.utils.utcnow(),
+                )
+                emb.set_thumbnail(url=after.display_avatar.url)
+                try:
+                    await b_ch.send(content=after.mention, embed=emb)
+                except Exception:
+                    pass
+
+
+# =====================================================================
+# 8. SLASH COMMANDS (COMPLETE V100 CONTROL SUITE)
+# =====================================================================
+def reg_cmds(bot: WelcomerV100Bot):
+    @bot.tree.command(name="welcome_setup", description="Set Welcome Channel, Goodbye Channel, Security Logs, Boost Channel & Accent Color")
+    async def s_setup(
+        i: discord.Interaction,
+        welcome_channel: discord.TextChannel,
+        goodbye_channel: discord.TextChannel = None,
+        log_channel: discord.TextChannel = None,
+        boost_channel: discord.TextChannel = None,
+        accent_hex: str = "F5B800",
+    ):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        c.update({
+            "welcome_ch": welcome_channel.id,
+            "goodbye_ch": goodbye_channel.id if goodbye_channel else 0,
+            "log_ch": log_channel.id if log_channel else 0,
+            "boost_ch": boost_channel.id if boost_channel else welcome_channel.id,
+            "accent_hex": accent_hex.strip().lstrip("#")[:6] or "F5B800",
+        })
+        save_db()
+        await refresh_guild_invites(i.guild)
+        await i.response.send_message(
+            f"✅ **Welcomer V100 Configured!**\n"
+            f"👋 **Welcome:** {welcome_channel.mention} • 🚪 **Goodbye:** {goodbye_channel.mention if goodbye_channel else '*Off*'}\n"
+            f"🛡️ **Alt/Raid Logs:** {log_channel.mention if log_channel else '*Off*'} • 💎 **Boosts:** {(boost_channel or welcome_channel).mention}\n"
+            f"🎨 **PNG Banner Cards:** `{'ENABLED 🟢' if PIL_AVAILABLE else 'Embed Mode (add pillow to requirements.txt for PNG cards)'}`\n\n"
+            f"👉 Run **`/welcome_test`** right now to preview your live welcome card!",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="welcome_customize", description="Customize title, message, DM packet, banner image, Rules URL & Group URL")
+    async def s_cust(
+        i: discord.Interaction,
+        title: str = None,
+        message: str = None,
+        dm_enabled: bool = None,
+        dm_message: str = None,
+        rules_url: str = None,
+        group_url: str = None,
+        banner_url: str = None,
+        use_png_card: bool = None,
+    ):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        if title is not None:
+            c["title"] = title[:180]
+        if message is not None:
+            c["message"] = message.replace("\\n", "\n")[:1500]
+        if dm_enabled is not None:
+            c["dm_enabled"] = dm_enabled
+        if dm_message is not None:
+            c["dm_message"] = dm_message.replace("\\n", "\n")[:1200]
+        if rules_url is not None:
+            c["rules_url"] = rules_url.strip()
+        if group_url is not None:
+            c["group_url"] = group_url.strip()
+        if banner_url is not None:
+            c["banner_url"] = banner_url.strip()
+        if use_png_card is not None:
+            c["use_card_image"] = use_png_card
+        save_db()
+        await i.response.send_message(
+            "✅ **Welcomer V100 Design Updated!**\n"
+            "Available placeholders: `{mention}`, `{user}`, `{server}`, `{count}`, `{ordinal}`, `{inviter}`, `{inviter_count}`, `{created_rel}`\n"
+            "👉 Test it live with **`/welcome_test`**!",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="welcome_autorole", description="Set Human Auto-Roles (up to 3), Bot Auto-Role & Rejoin Role Restoration")
+    async def s_ar(
+        i: discord.Interaction,
+        human_role_1: discord.Role = None,
+        human_role_2: discord.Role = None,
+        human_role_3: discord.Role = None,
+        bot_role: discord.Role = None,
+        restore_roles_on_rejoin: bool = True,
+    ):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        c["human_roles"] = [r.id for r in (human_role_1, human_role_2, human_role_3) if r]
+        c["bot_role"] = bot_role.id if bot_role else 0
+        c["restore_roles"] = restore_roles_on_rejoin
+        save_db()
+        h_str = ", ".join(f"<@&{rid}>" for rid in c["human_roles"]) or "*None*"
+        await i.response.send_message(
+            f"✅ **Auto-Role Engine Updated!**\n"
+            f"👤 **Human Auto-Roles:** {h_str}\n"
+            f"🤖 **Bot Auto-Role:** {bot_role.mention if bot_role else '*None*'}\n"
+            f"♻️ **Rejoin Role Memory:** `{'ON 🟢' if restore_roles_on_rejoin else 'OFF 🔴'}`\n"
+            f"*(Make sure my Bot Role sits ABOVE these roles in Server Settings ➔ Roles!)*",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="welcome_security", description="Configure Alt-Account Age Shield, Raid-Spike Threshold & Quarantine Role")
+    async def s_sec(
+        i: discord.Interaction,
+        min_account_age_days: int = 7,
+        raid_joins_threshold: int = 6,
+        quarantine_role: discord.Role = None,
+        raid_mode: bool = None,
+    ):
+        if not i.user.guild_permissions.administrator:
+            return await i.response.send_message("❌ Administrators only.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        c["min_age_days"] = max(0, min(min_account_age_days, 365))
+        c["raid_threshold"] = max(3, min(raid_joins_threshold, 50))
+        if quarantine_role is not None:
+            c["quarantine_role"] = quarantine_role.id
+        if raid_mode is not None:
+            c["raid_mode"] = raid_mode
+        save_db()
+        q_str = f"<@&{c['quarantine_role']}>" if c["quarantine_role"] else "*None*"
+        await i.response.send_message(
+            f"🛡️ **V100 Security Shield Updated!**\n"
+            f"👶 **Alt Flag Threshold:** `< {c['min_age_days']} day(s)`\n"
+            f"🚨 **Raid Spike Trigger:** `{c['raid_threshold']}` joins in `{c['raid_window_sec']}s`\n"
+            f"🔒 **Quarantine Role:** {q_str}\n"
+            f"⚡ **Raid Mode Currently:** `{'ACTIVE 🔴' if c['raid_mode'] else 'NORMAL 🟢'}`",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="welcome_test", description="Send a live preview of your V100 Welcome Card & Buttons right now")
+    async def s_test(i: discord.Interaction):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        await send_welcome_packet(i.user, is_test=True, override_ch=i.channel)
+        await i.followup.send("✅ Live V100 welcome preview posted in this channel!", ephemeral=True)
+
+    @bot.tree.command(name="invites", description="Check invite stats (Regular, Left & Fake Alts) for yourself or a member")
+    async def s_inv(i: discord.Interaction, member: discord.Member = None):
+        target = member or i.user
+        st = gcfg(i.guild.id)["invite_stats"].get(str(target.id), {"regular": 0, "left": 0, "fake": 0})
+        net = max(0, st["regular"] - st["left"])
+        emb = discord.Embed(
+            title=f"🎟️ Invite Analytics — {target.display_name}",
+            description=(
+                f"🏆 **Total Active Invites:** **`{net}`**\n"
+                f"╰ ✅ Regular: `{st['regular']}` • 🚪 Left: `{st['left']}` • ⚠️ Fake/Alts: `{st['fake']}`"
+            ),
+            color=parse_hex_color(gcfg(i.guild.id).get("accent_hex", "F5B800")),
+        )
+        emb.set_thumbnail(url=target.display_avatar.url)
+        await i.response.send_message(embed=emb)
+
+    @bot.tree.command(name="invite_leaderboard", description="Show the Top 10 Server Inviters Leaderboard")
+    async def s_lb(i: discord.Interaction):
+        stats = gcfg(i.guild.id)["invite_stats"]
+        ranked = sorted(
+            ((uid, max(0, d["regular"] - d["left"]), d["regular"], d["left"]) for uid, d in stats.items()),
+            key=lambda x: x[1],
+            reverse=True,
+        )[:10]
+        if not ranked:
+            return await i.response.send_message("📊 No tracked invites yet!", ephemeral=True)
+        lines = [f"**#{idx}** <@{uid}> — **`{net}`** invites *(+{reg} joined, -{lft} left)*" for idx, (uid, net, reg, lft) in enumerate(ranked, 1)]
+        await i.response.send_message(embed=discord.Embed(title=f"🏆 {i.guild.name} — Top Inviters", description="\n".join(lines), color=discord.Color.gold()))
+
+    @bot.tree.command(name="welcome_dashboard", description="Inspect your full Welcomer V100 settings & live stats")
+    async def s_dash(i: discord.Interaction):
+        if not i.user.guild_permissions.manage_guild:
+            return await i.response.send_message("❌ Manage Server / Admin required.", ephemeral=True)
+        c = gcfg(i.guild.id)
+        w_str = f"<#{c['welcome_ch']}>" if c["welcome_ch"] else "*Not set*"
+        gb_str = f"<#{c['goodbye_ch']}>" if c["goodbye_ch"] else "*Off*"
+        l_str = f"<#{c['log_ch']}>" if c["log_ch"] else "*Off*"
+        b_str = f"<#{c['boost_ch']}>" if c["boost_ch"] else "*Welcome Ch*"
+        emb = discord.Embed(
+            title=f"⚙️ {i.guild.name} — WELCOMER V100 DASHBOARD",
+            description=(
+                f"👋 **Welcome:** {w_str} • 🚪 **Goodbye:** {gb_str}\n"
+                f"🛡️ **Logs:** {l_str} • 💎 **Boosts:** {b_str}\n"
+                f"🎨 **PNG Cards:** `{'ON 🟢' if (c['use_card_image'] and PIL_AVAILABLE) else 'Embed Mode'}` • "
+                f"💌 **DM Packet:** `{'ON 🟢' if c['dm_enabled'] else 'OFF 🔴'}`\n"
+                f"♻️ **Rejoin Role Restore:** `{'ON 🟢' if c['restore_roles'] else 'OFF 🔴'}` • "
+                f"🚨 **Raid Mode:** `{'ACTIVE 🔴' if c['raid_mode'] else 'NORMAL 🟢'}`\n"
+                f"📈 **Total Welcomed:** `{c['total_welcomed']:,}` • 🎟️ **Cached Invites:** `{len(INVITE_CACHE.get(i.guild.id, {}))}`"
+            ),
+            color=parse_hex_color(c.get("accent_hex", "F5B800")),
+        )
+        await i.response.send_message(embed=emb, ephemeral=True)
+
+
+# =====================================================================
+# 9. MAIN ENTRYPOINT (24/7 + 429 AUTO-RETRY)
+# =====================================================================
+async def main():
+    global BOT_STATUS
+    await run_web()
+    asyncio.create_task(self_ping())
+    if not TOKEN:
+        BOT_STATUS = "MISSING BOT_TOKEN"
+        print("❌ ERROR: Add BOT_TOKEN in Environment Variables!")
+        while True:
+            await asyncio.sleep(3600)
+    mem_i, w = True, 90
+    while True:
+        bot = WelcomerV100Bot(mem_i)
+        reg_cmds(bot)
+        try:
+            await bot.start(TOKEN)
+            break
+        except discord.PrivilegedIntentsRequired:
+            print("⚠️ Enable SERVER MEMBERS INTENT in Discord Developer Portal -> Bot so joins & autoroles trigger!")
+            await bot.close()
+            mem_i = False
+        except discord.HTTPException as e:
+            await bot.close()
+            if e.status == 429:
+                BOT_STATUS = f"429 wait {w}s"
+                await asyncio.sleep(w)
+                w = min(w + 60, 300)
+            else:
+                await asyncio.sleep(60)
+        except Exception as e:
+            await bot.close()
+            BOT_STATUS = f"Retry ({type(e).__name__})"
+            await asyncio.sleep(60)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    
